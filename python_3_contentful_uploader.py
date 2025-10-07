@@ -1,0 +1,864 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Contentful Management API Uploader for Python 3.13
+Uploads blog posts from JSON file to Contentful space
+"""
+
+import json
+from urllib import request, error
+import ssl
+import sys
+import time
+import os
+from datetime import datetime
+from urllib.parse import quote as urllib_quote
+import re
+import mimetypes
+
+# Contentful Configuration - KEEP THESE AS STRINGS
+SPACE_ID = "alwdzgjlz5qv"
+ENVIRONMENT = "marketing-blog-test"
+CMA_TOKEN = "CFPAT-LpdbClVOJQasRAQUHMDoDYJ1MWpS8qEgwZzJpEWc7m0"
+CONTENT_TYPE_ID = "component"
+
+# Base URL for Contentful Management API
+BASE_URL = (
+    f"https://api.contentful.com/spaces/{SPACE_ID}/environments/{ENVIRONMENT}"
+)
+
+
+# --- Core HTTP Functions ---
+
+def create_ssl_context():
+    """Create SSL context for modern Python 3 requests"""
+    return ssl.create_default_context()
+
+
+def make_request(url, method="GET", data=None, headers=None):
+    """Make HTTP request using urllib.request with proper error handling"""
+    if headers is None:
+        headers = {}
+
+    # Add required headers
+    headers["Authorization"] = "Bearer " + CMA_TOKEN
+    headers["Content-Type"] = "application/vnd.contentful.management.v1+json"
+
+    # Prepare data for request
+    if data is not None:
+        data = json.dumps(data).encode("utf-8")
+
+    # Create request object
+    req = request.Request(url, data=data, headers=headers, method=method)
+
+    try:
+        # Open URL with SSL context
+        context = create_ssl_context()
+        response = request.urlopen(req, context=context)
+
+        response_data = response.read().decode("utf-8")
+        return json.loads(response_data)
+
+    except error.HTTPError as e:
+        error_body = e.read().decode("utf-8")
+        print(f"HTTP Error {e.code}: {e.reason}")
+        print(f"Error body: {error_body}")
+
+        # Handle specific error cases
+        if e.code == 409:
+            print("Entry with this ID already exists. Try running the script again to create with a new timestamp.")
+        elif e.code == 422:
+            print("Validation error - check the data format and field types.")
+        elif e.code == 401:
+            print("Authentication failed - check your CMA token.")
+        elif e.code == 404:
+            print("Space or environment not found - check your space ID and environment.")
+
+        return None
+    except Exception as e:
+        print(f"Request failed: {e}")
+        return None
+
+
+# --- Content Cleaning and Conversion Functions (FIXED TOC LOGIC) ---
+
+def remove_table_of_contents(content):
+    """
+    CORRECTLY REMOVES the "Table of contents" paragraph and the 
+    immediately following ordered list.
+    """
+    if not content:
+        return content
+
+    # The pattern matches:
+    # 1. <p> tag containing "Table of contents" (case-insensitive)
+    # 2. Optional whitespace/newlines (\s*)
+    # 3. <ol> tag containing at least one <a> tag
+
+    # We use a single capturing group to capture the entire block to be removed.
+    toc_pattern = (
+        # <p>...</p> + optional space
+        r'(<p[^>]*>.*?Table\s+of\s+contents.*?<\/p>\s*'
+        r'<ol[^>]*>.*?<\/ol>)'                           # <ol>...</ol> block
+    )
+
+    # Use re.DOTALL to match across newlines and re.IGNORECASE for case-insensitivity
+
+    # Find the entire TOC block and replace it with an empty string.
+    # The non-greedy search (.*?) is crucial.
+    cleaned_content = re.sub(
+        toc_pattern,
+        '',
+        content,
+        flags=re.DOTALL | re.IGNORECASE,
+        count=1  # Only replace the first occurrence (usually the only one)
+    )
+
+    if cleaned_content != content:
+        print("INFO: Successfully removed Table of Contents block.")
+        return cleaned_content.strip()
+
+    return content
+
+
+def convert_paragraph_with_links(paragraph_html):
+    """Convert paragraph HTML to either simple text or inline content with links"""
+    if not paragraph_html:
+        return ""
+
+    if "<a " not in paragraph_html:
+        return re.sub(r'<[^>]+>', '', paragraph_html).strip()
+
+    inline_content = []
+
+    parts = re.split(r'(\s*<a[^>]*>.*?</a>\s*)',
+                     paragraph_html, flags=re.DOTALL)
+
+    for i, part in enumerate(parts):
+        if not part:
+            continue
+
+        link_match = re.match(
+            r'(\s*)<a[^>]+href="([^"]*)"[^>]*>(.*?)</a>(\s*)', part, re.DOTALL)
+        if link_match:
+            space_before = link_match.group(1)
+            url = link_match.group(2)
+            link_text = re.sub(r'<[^>]+>', '', link_match.group(3)).strip()
+            space_after = link_match.group(4)
+
+            if link_text and url:
+                if space_before and inline_content:
+                    if inline_content[-1]["type"] == "text":
+                        if not inline_content[-1]["text"].endswith(" "):
+                            inline_content[-1]["text"] += " "
+                    else:
+                        inline_content.append({"type": "text", "text": " "})
+
+                inline_content.append({
+                    "type": "hyperlink",
+                    "url": url,
+                    "text": link_text
+                })
+
+                if space_after and i < len(parts) - 1:
+                    inline_content.append({"type": "text", "text": " "})
+        else:
+            text = re.sub(r'<[^>]+>', '', part)
+            if text:
+                inline_content.append({
+                    "type": "text",
+                    "text": text
+                })
+
+    return inline_content if inline_content else ""
+
+
+def clean_html_content(content):
+    """Clean and convert HTML content to structured format"""
+    if not content:
+        return []
+
+    # 1. REMOVE TABLE OF CONTENTS BLOCK (NEW/FIXED)
+    content = remove_table_of_contents(content)
+
+    # 2. REMOVE WORDPRESS BLOCK COMMENTS
+    content = re.sub(r'', '', content)
+    content = re.sub(r'', '', content)
+
+    # Split content into sections
+    sections = []
+
+    # Split by HTML block elements
+    parts = re.split(
+        r'(<h[1-6][^>]*>.*?</h[1-6]>|<p[^>]*>.*?</p>|<ul[^>]*>.*?</ul>|<ol[^>]*>.*?</ol>|<img[^>]*>)', content, flags=re.DOTALL)
+
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+
+        # Handle headings
+        heading_match = re.match(
+            r'<h([1-6])[^>]*>(.*?)</h[1-6]>', part, re.DOTALL)
+        if heading_match:
+            level = int(heading_match.group(1))
+            heading_content = convert_paragraph_with_links(
+                heading_match.group(2))
+            if heading_content:
+                sections.append(
+                    {"type": "heading", "level": level, "content": heading_content})
+            continue
+
+        # Handle paragraphs
+        p_match = re.match(r'<p[^>]*>(.*?)</p>', part, re.DOTALL)
+        if p_match:
+            paragraph_content = convert_paragraph_with_links(p_match.group(1))
+            if paragraph_content:
+                sections.append(
+                    {"type": "paragraph", "content": paragraph_content})
+            continue
+
+        # Handle images
+        img_match = re.search(
+            r'<img[^>]+src="([^"]+)"[^>]*(?:alt="([^"]*)")?[^>]*>', part)
+        if img_match:
+            src = img_match.group(1)
+            alt = img_match.group(2) or ""
+            sections.append({"type": "image", "src": src, "alt": alt})
+            continue
+
+        # Handle lists
+        list_match = re.match(r'<(ul|ol)[^>]*>(.*?)</\1>', part, re.DOTALL)
+        if list_match:
+            list_type = list_match.group(1)
+            list_content = list_match.group(2)
+            items = []
+            li_matches = re.findall(
+                r'<li[^>]*>(.*?)</li>', list_content, re.DOTALL)
+            for li_content in li_matches:
+                item_content = convert_paragraph_with_links(li_content)
+                if item_content:
+                    items.append(item_content)
+
+            if items:
+                sections.append({
+                    "type": "list",
+                    "ordered": list_type == "ol",
+                    "items": items
+                })
+            continue
+
+        # Handle plain text (fallback)
+        text_content = convert_paragraph_with_links(part)
+        if text_content and isinstance(text_content, str) and len(text_content) > 10:
+            sections.append({"type": "paragraph", "content": text_content})
+        elif isinstance(text_content, list):
+            sections.append({"type": "paragraph", "content": text_content})
+
+    return sections
+
+
+def upload_image_asset(image_url, alt_text=""):
+    """Upload an image from URL to Contentful as an asset"""
+
+    if not image_url:
+        return None
+
+    print(f"Uploading image: {image_url}")
+
+    try:
+        # Download the image first
+        image_req = request.Request(image_url)
+        image_req.add_header(
+            "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        )
+
+        context = create_ssl_context()
+        image_response = request.urlopen(image_req, context=context)
+
+        content_type = image_response.info().get("content-type", "image/jpeg")
+
+        # Extract filename from URL
+        filename = os.path.basename(image_url.split("?")[0])
+        if not filename or "." not in filename:
+            guessed_ext = mimetypes.guess_extension(content_type)
+            if guessed_ext:
+                filename = "image" + guessed_ext
+            else:
+                filename = "image.jpg"
+
+        # 1. Create asset entry
+        asset_data = {
+            "fields": {
+                "title": {"en-US": alt_text if alt_text else filename},
+                "description": {"en-US": alt_text if alt_text else ""},
+                "file": {
+                    "en-US": {
+                        "contentType": content_type,
+                        "fileName": filename,
+                        "upload": image_url,  # Use the URL directly for upload
+                    }
+                },
+            }
+        }
+
+        asset_url = f"{BASE_URL}/assets"
+        asset_response = make_request(
+            asset_url, method="POST", data=asset_data
+        )
+
+        if not asset_response:
+            print("Failed to create asset")
+            return None
+
+        asset_id = asset_response.get("sys", {}).get("id")
+        print(f"Asset created successfully: {asset_id}")
+
+        if not asset_id:
+            print(f"Could not get asset ID from response: {asset_response}")
+            return None
+
+        # 2. Process the asset
+        print(f"Processing asset: {asset_id}")
+        process_url = f"{BASE_URL}/assets/{asset_id}/files/en-US/process"
+        asset_version = asset_response.get("sys", {}).get("version", 1)
+
+        process_headers = {
+            "Authorization": "Bearer " + CMA_TOKEN,
+            "X-Contentful-Version": str(asset_version),
+        }
+
+        process_req = request.Request(
+            process_url,
+            data="".encode("utf-8"),
+            headers=process_headers,
+            method="PUT"
+        )
+
+        try:
+            context = create_ssl_context()
+            request.urlopen(process_req, context=context)
+            print(f"Successfully uploaded and processed asset: {asset_id}")
+            return asset_id
+
+        except error.HTTPError as e:
+            error_body = e.read().decode("utf-8")
+            print(
+                f"HTTP Error processing asset {asset_id}: {e.code} - {e.reason}")
+            print(f"Error body: {error_body}")
+            return asset_id
+
+        except Exception as e:
+            print(f"Error processing asset: {e}")
+            return asset_id
+
+    except Exception as e:
+        print(f"Error uploading image {image_url}: {e}")
+        return None
+
+
+def convert_body_to_rich_text(body_array):
+    """Convert the body array to Contentful Rich Text format"""
+    if not body_array:
+        return {"nodeType": "document", "data": {}, "content": []}
+
+    content = []
+
+    def create_text_node(value, is_hyperlink=False, url=None):
+        """Helper to create a text or hyperlink node."""
+        text_node = {
+            "nodeType": "text",
+            "value": value,
+            "marks": [],
+            "data": {},
+        }
+
+        if is_hyperlink:
+            if "https://www.point.me/c/insights/" in url:
+                url = url.replace(
+                    "https://www.point.me/c/insights/", "/insights/")
+
+            return {
+                "nodeType": "hyperlink",
+                "data": {"uri": url},
+                "content": [text_node]
+            }
+
+        return text_node
+
+    for item in body_array:
+        item_type = item.get("type", "")
+
+        if item_type == "paragraph" or item_type == "heading":
+            is_heading = item_type == "heading"
+            paragraph_content = item.get("content", "")
+
+            if is_heading:
+                level = item.get("level", 1)
+                rich_node_type = f"heading-{level}"
+            else:
+                rich_node_type = "paragraph"
+
+            if isinstance(paragraph_content, list):
+                nodes = []
+                for inline_item in paragraph_content:
+                    if inline_item.get("type") == "text":
+                        nodes.append(create_text_node(
+                            inline_item.get("text", "")))
+                    elif inline_item.get("type") == "hyperlink":
+                        nodes.append(
+                            create_text_node(
+                                inline_item.get("text", ""),
+                                is_hyperlink=True,
+                                url=inline_item.get("url", "")
+                            )
+                        )
+
+                content.append({
+                    "nodeType": rich_node_type,
+                    "data": {},
+                    "content": nodes,
+                })
+            else:
+                content.append({
+                    "nodeType": rich_node_type,
+                    "data": {},
+                    "content": [create_text_node(paragraph_content)],
+                })
+
+        elif item_type == "image":
+            alt_text = item.get("alt", "")
+            src = item.get("src", "")
+
+            asset_id = upload_image_asset(src, alt_text)
+
+            if asset_id:
+                content.append({
+                    "nodeType": "embedded-asset-block",
+                    "data": {
+                        "target": {
+                            "sys": {
+                                "type": "Link",
+                                "linkType": "Asset",
+                                "id": asset_id,
+                            }
+                        }
+                    },
+                    "content": [],
+                })
+            else:
+                content.append({
+                    "nodeType": "paragraph",
+                    "data": {},
+                    "content": [
+                        create_text_node(
+                            f"[Image could not be uploaded: {alt_text} - {src}]")
+                    ],
+                })
+
+        elif item_type == "list":
+            list_type = "ordered-list" if item.get(
+                "ordered", False) else "unordered-list"
+            list_items = []
+
+            for list_item in item.get("items", []):
+                list_item_nodes = []
+
+                if isinstance(list_item, list):
+                    for inline_item in list_item:
+                        if inline_item.get("type") == "text":
+                            list_item_nodes.append(
+                                create_text_node(inline_item.get("text", "")))
+                        elif inline_item.get("type") == "hyperlink":
+                            list_item_nodes.append(
+                                create_text_node(
+                                    inline_item.get("text", ""),
+                                    is_hyperlink=True,
+                                    url=inline_item.get("url", "")
+                                )
+                            )
+                else:
+                    item_text = list_item.get("content", "") if isinstance(
+                        list_item, dict) else list_item
+                    list_item_nodes.append(create_text_node(item_text))
+
+                list_items.append({
+                    "nodeType": "list-item",
+                    "data": {},
+                    "content": [
+                        {"nodeType": "paragraph", "data": {},
+                            "content": list_item_nodes}
+                    ],
+                })
+
+            content.append(
+                {"nodeType": list_type, "data": {}, "content": list_items})
+
+    return {"nodeType": "document", "data": {}, "content": content}
+
+
+def create_slug(title):
+    """Create a URL-friendly slug from a title"""
+    slug = (
+        title.lower()
+        .replace(" ", "-")
+        .replace("?", "").replace("!", "").replace(",", "").replace(".", "")
+        .replace("'", "").replace('"', "").replace(":", "").replace(";", "")
+        .replace("(", "").replace(")", "").replace("&", "and").replace("$", "")
+        .replace("%", "")
+    )
+    slug = "".join(c for c in slug if c.isalnum() or c == "-")
+    while "--" in slug:
+        slug = slug.replace("--", "-")
+    slug = slug.strip("-")
+    return slug[:100]
+
+
+def search_person_by_name(full_name):
+    """Search for existing person entry by name"""
+    print(f"Searching for person: {full_name}")
+    search_url = f"{BASE_URL}/entries?content_type=person&fields.name[match]={urllib_quote(full_name)}"
+    result = make_request(search_url)
+
+    if result and result.get("items"):
+        print(f"Found existing person: {full_name}")
+        return result["items"][0]
+    else:
+        print(f"No existing person found for: {full_name}")
+        return None
+
+
+def create_person_entry(author_info):
+    """Create a new person entry in Contentful"""
+    full_name = author_info.get("full_name", "Unknown")
+    person_slug = create_slug(full_name)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    person_entry_id = f"person-{person_slug[:30]}-{timestamp}"
+
+    print(f"Creating new person: {full_name}")
+
+    person_data = {
+        "fields": {
+            "name": {"en-US": full_name},
+            "slug": {"en-US": person_slug},
+            "jobTitle": {"en-US": "Point.Me"},
+            "indexed": {"en-US": True},
+            "hidden": {"en-US": False},
+        }
+    }
+
+    email = author_info.get("email", "").strip()
+    if email:
+        person_data["fields"]["emailAddress"] = {"en-US": email}
+
+    url = f"{BASE_URL}/entries/{person_entry_id}"
+    headers = {"X-Contentful-Content-Type": "person"}
+    response = make_request(
+        url, method="PUT", data=person_data, headers=headers)
+
+    if response:
+        print(f"Successfully created person: {person_entry_id}")
+        return response
+    else:
+        print(f"Failed to create person: {full_name}")
+        return None
+
+
+def get_or_create_person(author_info):
+    """Get existing person or create a new one"""
+    if not author_info or not author_info.get("full_name", "").strip():
+        return None
+
+    full_name = author_info.get("full_name").strip()
+
+    existing_person = search_person_by_name(full_name)
+    if existing_person:
+        return existing_person
+
+    return create_person_entry(author_info)
+
+
+def search_tag_by_name(tag_name):
+    """Search for existing tag entry by name"""
+    print(f"Searching for tag: {tag_name}")
+    search_url = f"{BASE_URL}/entries?content_type=tag&fields.name[match]={urllib_quote(tag_name)}"
+    result = make_request(search_url)
+
+    if result and result.get("items"):
+        print(f"Found existing tag: {tag_name}")
+        return result["items"][0]
+    else:
+        print(f"No existing tag found for: {tag_name}")
+        return None
+
+
+def create_tag_entry(category_name, featured_image_asset_id):
+    """Create a new tag entry in Contentful"""
+    print(f"Creating new tag: {category_name}")
+
+    tag_slug = create_slug(category_name)
+    cms_label = f"{category_name} tag"
+    description = f"{category_name} related articles"
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    tag_entry_id = f"tag-{tag_slug[:30]}-{timestamp}"
+
+    tag_data = {
+        "fields": {
+            "cmsLabel": {"en-US": cms_label},
+            "name": {"en-US": category_name},
+            "tagType": {
+                "en-US": {
+                    "sys": {
+                        "type": "Link",
+                        "linkType": "Entry",
+                        "id": "vAweVbOxp80avHmjvV6sY",  # Hardcoded ID
+                    }
+                }
+            },
+            "slug": {"en-US": tag_slug},
+            "description": {"en-US": description},
+            "indexed": {"en-US": True},
+            "hidden": {"en-US": False},
+        }
+    }
+
+    if featured_image_asset_id:
+        tag_data["fields"]["featuredImage"] = {
+            "en-US": {
+                "sys": {
+                    "type": "Link",
+                    "linkType": "Asset",
+                    "id": featured_image_asset_id,
+                }
+            }
+        }
+
+    url = f"{BASE_URL}/entries/{tag_entry_id}"
+    headers = {"X-Contentful-Content-Type": "tag"}
+    response = make_request(url, method="PUT", data=tag_data, headers=headers)
+
+    if response:
+        print(f"Successfully created tag: {tag_entry_id}")
+        return response
+    else:
+        print(f"Failed to create tag: {category_name}")
+        return None
+
+
+def get_or_create_tag(category_name, featured_image_asset_id):
+    """Get existing tag or create a new one"""
+    if not category_name or not category_name.strip():
+        return None
+
+    category_name = category_name.strip()
+
+    existing_tag = search_tag_by_name(category_name)
+    if existing_tag:
+        return existing_tag
+
+    return create_tag_entry(category_name, featured_image_asset_id)
+
+
+def create_component_entry(post_data):
+    """Create a component entry in Contentful"""
+
+    heading = post_data.get("heading", "Untitled")
+    slug_base = create_slug(heading)
+    entry_id = slug_base[:50]
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    entry_id = f"{entry_id[:30]}-{timestamp}"
+
+    rich_text_body = convert_body_to_rich_text(post_data.get("body", []))
+
+    entry_data = {
+        "fields": {
+            "cmsLabel": {"en-US": post_data.get("cmsLabel", heading)},
+            "componentType": {"en-US": "Rich text"},
+            "heading": {"en-US": heading},
+            "body": {"en-US": rich_text_body},
+            "showHeading": {"en-US": False},
+        }
+    }
+
+    url = f"{BASE_URL}/entries/{entry_id}"
+    headers = {"X-Contentful-Content-Type": CONTENT_TYPE_ID}
+
+    print(f"Creating component: {heading}")
+    response = make_request(
+        url, method="PUT", data=entry_data, headers=headers)
+
+    if response:
+        print(f"Successfully created component: {entry_id}")
+        return response
+    else:
+        print(f"Failed to create component: {heading}")
+        return None
+
+
+def create_article_entry(component_response, post_data):
+    """Create an article entry that references the Rich text component"""
+
+    if not component_response:
+        return False
+
+    component_id = component_response.get("sys", {}).get("id")
+    if not component_id:
+        print("Could not get component ID from response")
+        return False
+
+    article_title = post_data.get("heading", "Untitled")
+    slug = create_slug(article_title)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    article_entry_id = f"article-{slug[:30]}-{timestamp}"
+
+    article_data = {
+        "fields": {
+            "articleType": {
+                "en-US": {
+                    "sys": {
+                        "type": "Link",
+                        "linkType": "Entry",
+                        "id": "3Do0pdEnkrkuzIQulsIwy3",  # Hardcoded ID
+                    }
+                }
+            },
+            "cmsLabel": {"en-US": article_title},
+            "title": {"en-US": article_title},
+            "slug": {"en-US": slug},
+            "content": {
+                "en-US": [
+                    {"sys": {"type": "Link", "linkType": "Entry", "id": component_id}}
+                ]
+            },
+        }
+    }
+
+    # Add publication date
+    publication_date = post_data.get("publicationDate")
+    if publication_date:
+        print(f"Adding publication date to article: {publication_date}")
+        article_data["fields"]["date"] = {"en-US": publication_date}
+
+    # --- Author and Image Handling ---
+
+    # Featured Image
+    featured_image_url = post_data.get("featuredImage")
+    featured_image_asset_id = None
+    if featured_image_url:
+        print(f"Uploading featured image: {featured_image_url}")
+        featured_image_asset_id = upload_image_asset(
+            featured_image_url, f"Featured image for {article_title}"
+        )
+        if featured_image_asset_id:
+            article_data["fields"]["featuredImage"] = {
+                "en-US": {"sys": {"type": "Link", "linkType": "Asset", "id": featured_image_asset_id}}
+            }
+
+    # Author
+    author_info = post_data.get("author")
+    if author_info:
+        person_response = get_or_create_person(author_info)
+        if person_response and person_response.get("sys", {}).get("id"):
+            person_id = person_response["sys"]["id"]
+            print(
+                f"Adding author to article: {author_info.get('full_name', 'Unknown')}")
+            article_data["fields"]["author"] = {
+                "en-US": {"sys": {"type": "Link", "linkType": "Entry", "id": person_id}}
+            }
+
+    # Tags (Categories)
+    categories = post_data.get("categories", [])
+    if categories:
+        tag_links = []
+        for category in categories:
+            tag_response = get_or_create_tag(category, featured_image_asset_id)
+            if tag_response and tag_response.get("sys", {}).get("id"):
+                tag_id = tag_response["sys"]["id"]
+                tag_links.append(
+                    {"sys": {"type": "Link", "linkType": "Entry", "id": tag_id}}
+                )
+
+        if tag_links:
+            article_data["fields"]["tags"] = {"en-US": tag_links}
+            print(f"Added {len(tag_links)} tags to article")
+
+    # Create the article entry
+    url = f"{BASE_URL}/entries/{article_entry_id}"
+    headers = {"X-Contentful-Content-Type": "article"}
+
+    print(f"Creating article: {article_title}")
+
+    response = make_request(
+        url, method="PUT", data=article_data, headers=headers)
+
+    if response:
+        print(f"Successfully created article: {article_entry_id}")
+        return True
+    else:
+        print(f"Failed to create article: {article_title}")
+        return False
+
+
+def create_entry(post_data):
+    """Create component and article entries"""
+    component_response = create_component_entry(post_data)
+    if component_response:
+        return create_article_entry(component_response, post_data)
+    return False
+
+
+def main():
+    """Main function to process the JSON file and upload entries"""
+
+    if len(sys.argv) != 2:
+        print("Usage: python contentful_uploader.py <json_file>", file=sys.stderr)
+        sys.exit(1)
+
+    json_file = sys.argv[1]
+
+    try:
+        with open(json_file, "r", encoding="utf-8") as f:
+            posts = json.load(f)
+
+        print(f"Loaded {len(posts)} posts from {json_file}")
+
+        # FOR TESTING: Only process a specific range of posts
+        start_article = 12  # First article to process (1-based)
+        end_article = 12  # Last article to process (1-based, inclusive)
+
+        print(
+            f"TESTING MODE: Processing articles {start_article} to {end_article}")
+        posts_to_process = posts[start_article - 1: end_article]
+
+        success_count = 0
+        total_count = len(posts_to_process)
+
+        for i, post in enumerate(posts_to_process, 1):
+            heading = post.get("heading", "Untitled")
+
+            print(f"\nProcessing post {i}/{total_count}: {heading}")
+
+            if create_entry(post):
+                success_count += 1
+
+            # Add a small delay to avoid rate limiting
+            time.sleep(1)
+
+        print("\n" + "=" * 50)
+        print("Upload completed!")
+        print(f"Successfully uploaded: {success_count}/{total_count}")
+
+    except IOError as e:
+        print(f"Error reading file {json_file}: {e}", file=sys.stderr)
+        sys.exit(1)
+    except ValueError as e:
+        print(f"Error parsing JSON: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"Unexpected error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
