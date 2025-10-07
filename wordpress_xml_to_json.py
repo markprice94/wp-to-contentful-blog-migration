@@ -78,6 +78,42 @@ def convert_paragraph_with_links(paragraph_html):
     return inline_content if inline_content else ""
 
 
+def parse_table_html(table_html):
+    """Parse HTML table and extract structured data with header detection"""
+    rows = []
+
+    # Extract all table rows
+    tr_matches = re.findall(r'<tr[^>]*>(.*?)</tr>', table_html, re.DOTALL)
+
+    for tr_content in tr_matches:
+        cells = []
+        is_header_row = False
+
+        # Check if this row contains <th> tags (header cells)
+        has_th = bool(re.search(r'<th[^>]*>', tr_content))
+        has_td = bool(re.search(r'<td[^>]*>', tr_content))
+
+        # Row is a header row if it contains <th> tags
+        is_header_row = has_th and not has_td
+
+        # Extract both <td> and <th> cells
+        cell_matches = re.findall(
+            r'<t[dh][^>]*>(.*?)</t[dh]>', tr_content, re.DOTALL)
+
+        for cell_content in cell_matches:
+            # Convert cell content (may contain links)
+            cell_data = convert_paragraph_with_links(cell_content)
+            cells.append(cell_data)
+
+        if cells:
+            rows.append({
+                "cells": cells,
+                "isHeader": is_header_row
+            })
+
+    return rows
+
+
 def clean_html_content(content):
     """Clean and convert HTML content to structured format"""
     if not content:
@@ -90,9 +126,9 @@ def clean_html_content(content):
     # Split content into sections
     sections = []
 
-    # Split by HTML block elements
+    # Split by HTML block elements (including tables and figures)
     parts = re.split(
-        r'(<h[1-6][^>]*>.*?</h[1-6]>|<p[^>]*>.*?</p>|<ul[^>]*>.*?</ul>|<ol[^>]*>.*?</ol>|<img[^>]*>)', content, flags=re.DOTALL)
+        r'(<h[1-6][^>]*>.*?</h[1-6]>|<p[^>]*>.*?</p>|<ul[^>]*>.*?</ul>|<ol[^>]*>.*?</ol>|<img[^>]*>|<figure[^>]*>.*?</figure>|<table[^>]*>.*?</table>)', content, flags=re.DOTALL)
 
     for part in parts:
         part = part.strip()
@@ -159,6 +195,19 @@ def clean_html_content(content):
                     "type": "list",
                     "ordered": list_type == "ol",
                     "items": items
+                })
+            continue
+
+        # Handle tables (both standalone and in figures)
+        table_match = re.search(r'<table[^>]*>(.*?)</table>', part, re.DOTALL)
+        if table_match:
+            table_content = table_match.group(1)
+            rows = parse_table_html(table_content)
+
+            if rows:
+                sections.append({
+                    "type": "table",
+                    "rows": rows
                 })
             continue
 

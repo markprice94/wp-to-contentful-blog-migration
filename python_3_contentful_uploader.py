@@ -16,10 +16,28 @@ from urllib.parse import quote as urllib_quote
 import re
 import mimetypes
 
+# Simple function to load environment variables from .env.local
+
+
+def load_env_file(filepath='.env.local'):
+    if os.path.exists(filepath):
+        with open(filepath, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    key, value = line.split('=', 1)
+                    # Remove quotes if present
+                    value = value.strip().strip('"').strip("'")
+                    os.environ[key.strip()] = value
+
+
+# Load environment variables
+load_env_file()
+
 # Contentful Configuration - KEEP THESE AS STRINGS
-SPACE_ID = "alwdzgjlz5qv"
-ENVIRONMENT = "marketing-blog-test"
-CMA_TOKEN = "CFPAT-LpdbClVOJQasRAQUHMDoDYJ1MWpS8qEgwZzJpEWc7m0"
+SPACE_ID = os.getenv("SPACE_ID")
+ENVIRONMENT = os.getenv("ENVIRONMENT")
+CMA_TOKEN = os.getenv("CMA_TOKEN")
 CONTENT_TYPE_ID = "component"
 
 # Base URL for Contentful Management API
@@ -494,6 +512,75 @@ def convert_body_to_rich_text(body_array):
             content.append(
                 {"nodeType": list_type, "data": {}, "content": list_items})
 
+        elif item_type == "table":
+            # Convert table to Contentful Rich Text table format
+            table_rows = []
+            rows_data = item.get("rows", [])
+
+            for row in rows_data:
+                table_cells = []
+                # Check if this row is marked as a header row
+                if isinstance(row, dict):
+                    is_header_row = row.get("isHeader", False)
+                    cells = row.get("cells", [])
+                else:
+                    # Legacy format: just a list of cells
+                    is_header_row = False
+                    cells = row
+
+                for cell_data in cells:
+                    # Create cell content nodes
+                    cell_content_nodes = []
+
+                    if isinstance(cell_data, list):
+                        # Cell contains inline content (text/links)
+                        for inline_item in cell_data:
+                            if inline_item.get("type") == "text":
+                                cell_content_nodes.append(
+                                    create_text_node(inline_item.get("text", "")))
+                            elif inline_item.get("type") == "hyperlink":
+                                cell_content_nodes.append(
+                                    create_text_node(
+                                        inline_item.get("text", ""),
+                                        is_hyperlink=True,
+                                        url=inline_item.get("url", "")
+                                    )
+                                )
+                    elif isinstance(cell_data, str):
+                        # Simple text cell
+                        cell_content_nodes.append(create_text_node(cell_data))
+
+                    # Wrap cell content in a paragraph
+                    cell_paragraph = {
+                        "nodeType": "paragraph",
+                        "data": {},
+                        "content": cell_content_nodes if cell_content_nodes else [create_text_node("")]
+                    }
+
+                    # Create table cell
+                    cell_node_type = "table-header-cell" if is_header_row else "table-cell"
+                    table_cells.append({
+                        "nodeType": cell_node_type,
+                        "data": {},
+                        "content": [cell_paragraph]
+                    })
+
+                # Create table row
+                if table_cells:
+                    table_rows.append({
+                        "nodeType": "table-row",
+                        "data": {},
+                        "content": table_cells
+                    })
+
+            # Add table to content
+            if table_rows:
+                content.append({
+                    "nodeType": "table",
+                    "data": {},
+                    "content": table_rows
+                })
+
     return {"nodeType": "document", "data": {}, "content": content}
 
 
@@ -824,8 +911,8 @@ def main():
         print(f"Loaded {len(posts)} posts from {json_file}")
 
         # FOR TESTING: Only process a specific range of posts
-        start_article = 12  # First article to process (1-based)
-        end_article = 12  # Last article to process (1-based, inclusive)
+        start_article = 20  # First article to process (1-based)
+        end_article = 20  # Last article to process (1-based, inclusive)
 
         print(
             f"TESTING MODE: Processing articles {start_article} to {end_article}")
