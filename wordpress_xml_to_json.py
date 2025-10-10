@@ -401,9 +401,29 @@ def parse_wordpress_xml(xml_file):
                 print(f"Warning: Could not parse date '{pub_date}': {e}")
                 publication_date = ""
 
-        creator_elem = item.find('.//{{{0}}}creator'.format(NS['dc']))
-        author_login = creator_elem.text if creator_elem is not None else ""
-        author_info = authors.get(author_login, {})
+        # Check for author in category domain="author"
+        # We ONLY use the author category, not dc:creator (which is just the WP user who published)
+        author_from_category = None
+        for category in item.findall('category'):
+            domain = category.get('domain', '')
+            if domain == 'author' and category.text:
+                author_from_category = category.text
+                break
+
+        # Set up author info based on category
+        author_info = None
+        if author_from_category:
+            # First check if this author exists in the WordPress authors list
+            author_info = authors.get(author_from_category, None)
+
+            # If not in authors dict, create basic info from the category slug
+            if not author_info:
+                # Convert slug to display name (e.g., "kimberly-dark" -> "Kimberly Dark")
+                display_name = author_from_category.replace('-', ' ').title()
+                author_info = {
+                    "full_name": display_name,
+                    "email": ""
+                }
 
         content_elem = item.find('.//{{{0}}}encoded'.format(NS['content']))
         content = content_elem.text if content_elem is not None else ""

@@ -276,6 +276,20 @@ def clean_html_content(content):
     return sections
 
 
+def search_asset_by_filename(filename):
+    """Search for existing asset by filename"""
+    print(f"Searching for asset with filename: {filename}")
+    search_url = f"{BASE_URL}/assets?fields.file.fileName={urllib_quote(filename)}&locale=en-US"
+    result = make_request(search_url)
+
+    if result and result.get("items"):
+        print(f"Found existing asset: {filename}")
+        return result["items"][0]
+    else:
+        print(f"No existing asset found for: {filename}")
+        return None
+
+
 def upload_image_asset(image_url, alt_text=""):
     """Upload an image from URL to Contentful as an asset"""
 
@@ -304,6 +318,14 @@ def upload_image_asset(image_url, alt_text=""):
                 filename = "image" + guessed_ext
             else:
                 filename = "image.jpg"
+
+        # Check if asset already exists
+        existing_asset = search_asset_by_filename(filename)
+        if existing_asset:
+            asset_id = existing_asset.get("sys", {}).get("id")
+            if asset_id:
+                print(f"Reusing existing asset: {asset_id}")
+                return asset_id
 
         # 1. Create asset entry
         asset_data = {
@@ -747,20 +769,39 @@ def get_or_create_tag(category_name, featured_image_asset_id):
     return create_tag_entry(category_name, featured_image_asset_id)
 
 
+def search_component_by_label(cms_label):
+    """Search for existing component entry by cmsLabel"""
+    print(f"Searching for component: {cms_label}")
+    search_url = f"{BASE_URL}/entries?content_type={CONTENT_TYPE_ID}&fields.cmsLabel[match]={urllib_quote(cms_label)}"
+    result = make_request(search_url)
+
+    if result and result.get("items"):
+        print(f"Found existing component: {cms_label}")
+        return result["items"][0]
+    else:
+        print(f"No existing component found for: {cms_label}")
+        return None
+
+
 def create_component_entry(post_data):
     """Create a component entry in Contentful"""
 
     heading = post_data.get("heading", "Untitled")
-    slug_base = create_slug(heading)
-    entry_id = slug_base[:50]
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    entry_id = f"{entry_id[:30]}-{timestamp}"
+    cms_label = post_data.get("cmsLabel", heading)
+
+    # Check if component already exists
+    existing_component = search_component_by_label(cms_label)
+    if existing_component:
+        component_id = existing_component.get("sys", {}).get("id")
+        if component_id:
+            print(f"Reusing existing component: {component_id}")
+            return existing_component
 
     rich_text_body = convert_body_to_rich_text(post_data.get("body", []))
 
     entry_data = {
         "fields": {
-            "cmsLabel": {"en-US": post_data.get("cmsLabel", heading)},
+            "cmsLabel": {"en-US": cms_label},
             "componentType": {"en-US": "Rich text"},
             "heading": {"en-US": heading},
             "body": {"en-US": rich_text_body},
@@ -768,22 +809,37 @@ def create_component_entry(post_data):
         }
     }
 
-    url = f"{BASE_URL}/entries/{entry_id}"
+    url = f"{BASE_URL}/entries"
     headers = {"X-Contentful-Content-Type": CONTENT_TYPE_ID}
 
     print(f"Creating component: {heading}")
     response = make_request(
-        url, method="PUT", data=entry_data, headers=headers)
+        url, method="POST", data=entry_data, headers=headers)
 
     if response:
-        print(f"Successfully created component: {entry_id}")
+        component_id = response.get("sys", {}).get("id")
+        print(f"Successfully created component: {component_id}")
         return response
     else:
         print(f"Failed to create component: {heading}")
         return None
 
 
-def create_article_entry(component_response, post_data):
+def search_article_by_label(cms_label):
+    """Search for existing article entry by cmsLabel"""
+    print(f"Searching for article: {cms_label}")
+    search_url = f"{BASE_URL}/entries?content_type=article&fields.cmsLabel[match]={urllib_quote(cms_label)}"
+    result = make_request(search_url)
+
+    if result and result.get("items"):
+        print(f"Found existing article: {cms_label}")
+        return result["items"][0]
+    else:
+        print(f"No existing article found for: {cms_label}")
+        return None
+
+
+def create_article_entry(component_response, post_data, background_colour=None):
     """Create an article entry that references the Rich text component"""
 
     if not component_response:
@@ -795,9 +851,17 @@ def create_article_entry(component_response, post_data):
         return False
 
     article_title = post_data.get("heading", "Untitled")
-    slug = create_slug(article_title)
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    article_entry_id = f"article-{slug[:30]}-{timestamp}"
+
+    # Check if article already exists
+    existing_article = search_article_by_label(article_title)
+    if existing_article:
+        article_id = existing_article.get("sys", {}).get("id")
+        if article_id:
+            print(f"Article already exists: {article_id}. Skipping creation.")
+            return True
+
+    # Create slug for article
+    article_slug = create_slug(article_title)
 
     article_data = {
         "fields": {
@@ -812,7 +876,7 @@ def create_article_entry(component_response, post_data):
             },
             "cmsLabel": {"en-US": article_title},
             "title": {"en-US": article_title},
-            "slug": {"en-US": slug},
+            "slug": {"en-US": article_slug},
             "content": {
                 "en-US": [
                     {"sys": {"type": "Link", "linkType": "Entry", "id": component_id}}
@@ -820,6 +884,12 @@ def create_article_entry(component_response, post_data):
             },
         }
     }
+
+    # Add background colour
+    if background_colour:
+        article_data["fields"]["backgroundColour"] = {
+            "en-US": background_colour}
+        print(f"Assigning background colour: {background_colour}")
 
     # Add publication date
     publication_date = post_data.get("publicationDate")
@@ -871,27 +941,28 @@ def create_article_entry(component_response, post_data):
             print(f"Added {len(tag_links)} tags to article")
 
     # Create the article entry
-    url = f"{BASE_URL}/entries/{article_entry_id}"
+    url = f"{BASE_URL}/entries"
     headers = {"X-Contentful-Content-Type": "article"}
 
     print(f"Creating article: {article_title}")
 
     response = make_request(
-        url, method="PUT", data=article_data, headers=headers)
+        url, method="POST", data=article_data, headers=headers)
 
     if response:
-        print(f"Successfully created article: {article_entry_id}")
+        article_id = response.get("sys", {}).get("id")
+        print(f"Successfully created article: {article_id}")
         return True
     else:
         print(f"Failed to create article: {article_title}")
         return False
 
 
-def create_entry(post_data):
+def create_entry(post_data, background_colour=None):
     """Create component and article entries"""
     component_response = create_component_entry(post_data)
     if component_response:
-        return create_article_entry(component_response, post_data)
+        return create_article_entry(component_response, post_data, background_colour)
     return False
 
 
@@ -910,9 +981,12 @@ def main():
 
         print(f"Loaded {len(posts)} posts from {json_file}")
 
+        # Background colours to cycle through
+        BACKGROUND_COLOURS = ["Purple", "Yellow", "Teal", "Orange", "Blue"]
+
         # FOR TESTING: Only process a specific range of posts
-        start_article = 20  # First article to process (1-based)
-        end_article = 20  # Last article to process (1-based, inclusive)
+        start_article = 22  # First article to process (1-based)
+        end_article = 22  # Last article to process (1-based, inclusive)
 
         print(
             f"TESTING MODE: Processing articles {start_article} to {end_article}")
@@ -926,7 +1000,13 @@ def main():
 
             print(f"\nProcessing post {i}/{total_count}: {heading}")
 
-            if create_entry(post):
+            # Calculate background colour based on original article index
+            # 0-based index in full posts array
+            article_index = start_article - 1 + (i - 1)
+            background_colour = BACKGROUND_COLOURS[article_index % len(
+                BACKGROUND_COLOURS)]
+
+            if create_entry(post, background_colour):
                 success_count += 1
 
             # Add a small delay to avoid rate limiting
