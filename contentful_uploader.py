@@ -15,6 +15,8 @@ from datetime import datetime
 from urllib.parse import quote as urllib_quote
 import re
 import mimetypes
+import argparse
+import html
 
 # Simple function to load environment variables from .env.local
 
@@ -145,7 +147,8 @@ def convert_paragraph_with_links(paragraph_html):
         return ""
 
     if "<a " not in paragraph_html:
-        return re.sub(r'<[^>]+>', '', paragraph_html).strip()
+        # Decode HTML entities like &nbsp; &amp; etc.
+        return html.unescape(re.sub(r'<[^>]+>', '', paragraph_html).strip())
 
     inline_content = []
 
@@ -161,7 +164,9 @@ def convert_paragraph_with_links(paragraph_html):
         if link_match:
             space_before = link_match.group(1)
             url = link_match.group(2)
-            link_text = re.sub(r'<[^>]+>', '', link_match.group(3)).strip()
+            # Decode HTML entities in link text
+            link_text = html.unescape(
+                re.sub(r'<[^>]+>', '', link_match.group(3)).strip())
             space_after = link_match.group(4)
 
             if link_text and url:
@@ -181,7 +186,8 @@ def convert_paragraph_with_links(paragraph_html):
                 if space_after and i < len(parts) - 1:
                     inline_content.append({"type": "text", "text": " "})
         else:
-            text = re.sub(r'<[^>]+>', '', part)
+            # Decode HTML entities in plain text
+            text = html.unescape(re.sub(r'<[^>]+>', '', part))
             if text:
                 inline_content.append({
                     "type": "text",
@@ -406,9 +412,12 @@ def convert_body_to_rich_text(body_array):
 
     def create_text_node(value, is_hyperlink=False, url=None):
         """Helper to create a text or hyperlink node."""
+        # Decode HTML entities like &nbsp; &amp; etc.
+        decoded_value = html.unescape(
+            value) if isinstance(value, str) else value
         text_node = {
             "nodeType": "text",
-            "value": value,
+            "value": decoded_value,
             "marks": [],
             "data": {},
         }
@@ -641,8 +650,6 @@ def create_person_entry(author_info):
     """Create a new person entry in Contentful"""
     full_name = author_info.get("full_name", "Unknown")
     person_slug = create_slug(full_name)
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    person_entry_id = f"person-{person_slug[:30]}-{timestamp}"
 
     print(f"Creating new person: {full_name}")
 
@@ -660,13 +667,14 @@ def create_person_entry(author_info):
     if email:
         person_data["fields"]["emailAddress"] = {"en-US": email}
 
-    url = f"{BASE_URL}/entries/{person_entry_id}"
+    url = f"{BASE_URL}/entries"
     headers = {"X-Contentful-Content-Type": "person"}
     response = make_request(
-        url, method="PUT", data=person_data, headers=headers)
+        url, method="POST", data=person_data, headers=headers)
 
     if response:
-        print(f"Successfully created person: {person_entry_id}")
+        person_id = response.get("sys", {}).get("id")
+        print(f"Successfully created person: {person_id}")
         return response
     else:
         print(f"Failed to create person: {full_name}")
@@ -709,9 +717,6 @@ def create_tag_entry(category_name, featured_image_asset_id):
     cms_label = f"{category_name} tag"
     description = f"{category_name} related articles"
 
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    tag_entry_id = f"tag-{tag_slug[:30]}-{timestamp}"
-
     tag_data = {
         "fields": {
             "cmsLabel": {"en-US": cms_label},
@@ -743,12 +748,13 @@ def create_tag_entry(category_name, featured_image_asset_id):
             }
         }
 
-    url = f"{BASE_URL}/entries/{tag_entry_id}"
+    url = f"{BASE_URL}/entries"
     headers = {"X-Contentful-Content-Type": "tag"}
-    response = make_request(url, method="PUT", data=tag_data, headers=headers)
+    response = make_request(url, method="POST", data=tag_data, headers=headers)
 
     if response:
-        print(f"Successfully created tag: {tag_entry_id}")
+        tag_id = response.get("sys", {}).get("id")
+        print(f"Successfully created tag: {tag_id}")
         return response
     else:
         print(f"Failed to create tag: {category_name}")
@@ -860,8 +866,13 @@ def create_article_entry(component_response, post_data, background_colour=None):
             print(f"Article already exists: {article_id}. Skipping creation.")
             return True
 
-    # Create slug for article
-    article_slug = create_slug(article_title)
+    # Use existing slug from post_data if available, otherwise generate one
+    article_slug = post_data.get("slug")
+    if article_slug:
+        print(f"Using existing slug from WordPress: {article_slug}")
+    else:
+        article_slug = create_slug(article_title)
+        print(f"Generated new slug: {article_slug}")
 
     article_data = {
         "fields": {
@@ -870,7 +881,7 @@ def create_article_entry(component_response, post_data, background_colour=None):
                     "sys": {
                         "type": "Link",
                         "linkType": "Entry",
-                        "id": "3Do0pdEnkrkuzIQulsIwy3",  # Hardcoded ID
+                        "id": "68Vun3nbgcEEaDgnatAsi9",  # Hardcoded ID
                     }
                 }
             },
@@ -969,11 +980,18 @@ def create_entry(post_data, background_colour=None):
 def main():
     """Main function to process the JSON file and upload entries"""
 
-    if len(sys.argv) != 2:
-        print("Usage: python contentful_uploader.py <json_file>", file=sys.stderr)
-        sys.exit(1)
+    # Parse command-line arguments
+    parser = argparse.ArgumentParser(
+        description='Upload blog posts from JSON file to Contentful')
+    parser.add_argument(
+        'json_file', help='Path to the JSON file with blog posts')
+    parser.add_argument('-start', type=int, default=1,
+                        help='Starting article index (1-based, default: 1)')
+    parser.add_argument('-test', type=int, default=None,
+                        help='Number of articles to process from start (default: all)')
 
-    json_file = sys.argv[1]
+    args = parser.parse_args()
+    json_file = args.json_file
 
     try:
         with open(json_file, "r", encoding="utf-8") as f:
@@ -982,15 +1000,23 @@ def main():
         print(f"Loaded {len(posts)} posts from {json_file}")
 
         # Background colours to cycle through
-        BACKGROUND_COLOURS = ["Purple", "Yellow", "Teal", "Orange", "Blue"]
+        BACKGROUND_COLOURS = ["Yellow", "Teal", "Orange", "Blue"]
 
-        # FOR TESTING: Only process a specific range of posts
-        start_article = 22  # First article to process (1-based)
-        end_article = 22  # Last article to process (1-based, inclusive)
+        # Process article range based on command-line arguments
+        start_article = args.start  # First article to process (1-based)
 
-        print(
-            f"TESTING MODE: Processing articles {start_article} to {end_article}")
-        posts_to_process = posts[start_article - 1: end_article]
+        # Calculate end_article based on -test flag
+        if args.test is not None:
+            # Last article to process (1-based, inclusive)
+            end_article = start_article + args.test
+            print(
+                f"TESTING MODE: Processing {args.test} articles starting from {start_article} (articles {start_article} to {end_article - 1})")
+            posts_to_process = posts[start_article - 1: end_article - 1]
+        else:
+            end_article = -1  # Process all articles from start_article onwards
+            print(
+                f"Processing all articles from {start_article} onwards ({len(posts) - start_article + 1} articles)")
+            posts_to_process = posts[start_article - 1:]
 
         success_count = 0
         total_count = len(posts_to_process)

@@ -370,16 +370,33 @@ def parse_wordpress_xml(xml_file):
     print(f"Found {len(items)} items total")
 
     for item in items:
-        # Check if this is a published post
+        # Check if this is a post (published or draft)
         post_type = item.find('.//{{{0}}}post_type'.format(NS['wp']))
         status = item.find('.//{{{0}}}status'.format(NS['wp']))
 
-        if (post_type is None or post_type.text != 'post' or
-                status is None or status.text != 'publish'):
+        if (post_type is None or post_type.text != 'post'):
+            continue
+
+        # Accept both published and draft posts
+        if status is None or status.text not in ['publish', 'draft']:
             continue
 
         title_elem = item.find('title')
         title = title_elem.text if title_elem is not None else "Untitled"
+
+        # Extract slug from link URL
+        link_elem = item.find('link')
+        slug = None
+        if link_elem is not None and link_elem.text:
+            link_url = link_elem.text.strip()
+            # Extract slug from URLs like https://www.point.me/c/insights/fly-to-japan-with-points-and-miles
+            if '/c/insights/' in link_url:
+                slug = link_url.split('/c/insights/')[-1].strip('/')
+                # Clean up any query parameters or fragments
+                if '?' in slug:
+                    slug = slug.split('?')[0]
+                if '#' in slug:
+                    slug = slug.split('#')[0]
 
         pub_date_elem = item.find('pubDate')
         pub_date = pub_date_elem.text if pub_date_elem is not None else ""
@@ -458,7 +475,8 @@ def parse_wordpress_xml(xml_file):
                 "email": author_info.get("email", "")
             } if author_info else None,
             "categories": categories,
-            "featuredImage": featured_image
+            "featuredImage": featured_image,
+            "slug": slug
         }
 
         posts.append(post_data)
@@ -469,12 +487,19 @@ def parse_wordpress_xml(xml_file):
 
 def main():
     """Main function"""
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         print(
-            "Usage: python wordpress_xml_to_json.py <wordpress_xml_file>", file=sys.stderr)
+            "Usage: python wordpress_xml_to_json.py <wordpress_xml_file> [output_json_file]", file=sys.stderr)
         sys.exit(1)
 
     xml_file = sys.argv[1]
+
+    # Determine output file name
+    if len(sys.argv) == 3:
+        output_file = sys.argv[2]
+    else:
+        base_name = os.path.splitext(os.path.basename(xml_file))[0]
+        output_file = f"{base_name}-posts.json"
 
     # Validation checks
     if not os.path.exists(xml_file):
@@ -485,9 +510,6 @@ def main():
         print(
             f"Error: Input must be a WordPress XML export (.xml/.wxr). Got '{os.path.splitext(xml_file)[1] or '<no extension>'}'.", file=sys.stderr)
         sys.exit(1)
-
-    base_name = os.path.splitext(os.path.basename(xml_file))[0]
-    output_file = f"{base_name}-posts.json"
 
     try:
         # Parse WordPress XML
